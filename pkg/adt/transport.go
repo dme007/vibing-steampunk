@@ -5,6 +5,7 @@ import (
 	"encoding/xml"
 	"fmt"
 	"net/http"
+	"sort"
 	"strings"
 )
 
@@ -60,12 +61,33 @@ type TransportInfo struct {
 const (
 	acceptTransportOrganizerV1     = "application/vnd.sap.adt.transportorganizer.v1+xml"
 	acceptTransportOrganizerTreeV1 = "application/vnd.sap.adt.transportorganizertree.v1+xml"
+
+	// transportSQLMaxRows bounds the E070/E07T fallback queries.
+	transportSQLMaxRows = 500
+
+	// sqlInListItemsPerLine wraps IN-lists onto new lines. The freestyle SQL
+	// endpoint truncates every line at 255 characters.
+	sqlInListItemsPerLine = 8
+
+	// maxTransportInList bounds how many transport numbers one IN-list names;
+	// longer lists are split across queries rather than truncated.
+	//
+	// Kept far below transportSQLMaxRows on purpose: the tree query returns one
+	// row per request, per task, per translated description. At 25 requests a
+	// chunk would need more than 20 rows each to hit the row cap, which no real
+	// transport has — so the cap never truncates a chunk silently.
+	maxTransportInList = 25
 )
 
 // --- Transport Operations ---
 
 // GetUserTransports retrieves all transport requests for a user.
 // Returns both workbench and customizing requests grouped by target system.
+//
+// Falls back to E070/E07T when the ADT API answers empty, for the same reason
+// ListTransports does: on systems without configured transport routes the CTS
+// tree endpoint returns an empty document, which is not the same as "this user
+// has no transports". Without the fallback the tool reports a false negative.
 func (c *Client) GetUserTransports(ctx context.Context, userName string) (*UserTransports, error) {
 	// Safety check
 	if err := c.checkSafety(OpTransport, "GetUserTransports"); err != nil {
@@ -83,7 +105,65 @@ func (c *Client) GetUserTransports(ctx context.Context, userName string) (*UserT
 		return nil, fmt.Errorf("get user transports failed: %w", err)
 	}
 
-	return parseUserTransports(resp.Body)
+	transports, err := parseUserTransports(resp.Body)
+	if err != nil {
+		return nil, err
+	}
+
+	if len(transports.Workbench) > 0 || len(transports.Customizing) > 0 {
+		return transports, nil
+	}
+
+	return c.getUserTransportsViaSQL(ctx, userName)
+}
+
+// getUserTransportsViaSQL rebuilds the request/task tree from E070/E07T.
+//
+// Scope: modifiable (TRSTATUS='D') requests the user owns, plus requests in
+// which the user owns a task — the latter are usable change targets even though
+// someone else holds the header. Released requests are omitted; they cannot
+// take a change. Task objects (E071) are not resolved.
+func (c *Client) getUserTransportsViaSQL(ctx context.Context, user string) (*UserTransports, error) {
+	owned, err := c.queryE070Rows(ctx, "e070~AS4USER = '"+sqlSafeValue(user)+"'")
+	if err != nil {
+		// Mirror listTransportsViaSQL: an unavailable fallback is an empty
+		// result, not an error.
+		return &UserTransports{}, nil
+	}
+
+	// A row is either a request header (STRKORR empty) or a task pointing at
+	// its header. Both routes lead to a request the user can write to.
+	var requestNumbers []string
+	seen := make(map[string]bool, len(owned))
+	for _, row := range owned {
+		number := row.Number
+		if row.Parent != "" {
+			number = row.Parent
+		}
+		if !seen[number] {
+			seen[number] = true
+			requestNumbers = append(requestNumbers, number)
+		}
+	}
+	if len(requestNumbers) == 0 {
+		return &UserTransports{}, nil
+	}
+
+	// Re-read the full tree: headers owned by someone else, and sibling tasks
+	// the user does not own, are both missing from the first query.
+	var rows []e070Row
+	for _, chunk := range chunkStrings(requestNumbers, maxTransportInList) {
+		list := sqlInList(chunk)
+		where := "( e070~TRKORR IN (\n  " + list + " )\n  OR e070~STRKORR IN (\n  " + list + " ) )"
+
+		chunkRows, err := c.queryE070Rows(ctx, where)
+		if err != nil {
+			return &UserTransports{}, nil
+		}
+		rows = append(rows, chunkRows...)
+	}
+
+	return buildUserTransports(rows, c.sessionLanguageKey(ctx)), nil
 }
 
 func parseUserTransports(data []byte) (*UserTransports, error) {
@@ -460,66 +540,297 @@ func (c *Client) ListTransports(ctx context.Context, user string) ([]TransportSu
 // listTransportsViaSQL queries E070/E07T tables to get modifiable transports.
 // Used as fallback when ADT API returns empty (common on sandbox systems).
 func (c *Client) listTransportsViaSQL(ctx context.Context, user string) ([]TransportSummary, error) {
-	// Query modifiable workbench requests (K) for the user
-	// TRFUNCTION: K=Workbench request, W=Customizing request, S=Task
-	// TRSTATUS: D=Modifiable, R=Released, N=Released (import started)
-	query := `SELECT e070~TRKORR, e070~TRFUNCTION, e070~TRSTATUS, e070~TARSYSTEM,
-		e070~AS4USER, e070~AS4DATE, e070~AS4TIME, e07t~AS4TEXT
-		FROM E070 AS e070
-		LEFT OUTER JOIN E07T AS e07t ON e070~TRKORR = e07t~TRKORR AND e07t~LANGU = 'E'
-		WHERE e070~AS4USER = '` + strings.ToUpper(user) + `'
-		AND e070~TRSTATUS = 'D'
-		AND e070~TRFUNCTION IN ('K', 'W')
-		ORDER BY e070~TRKORR DESCENDING`
+	// TRFUNCTION: K=Workbench request, W=Customizing request
+	where := "e070~AS4USER = '" + sqlSafeValue(user) + "'\n\t\tAND e070~TRFUNCTION IN ('K', 'W')"
 
-	result, err := c.RunQuery(ctx, query, 100)
+	rows, err := c.queryE070Rows(ctx, where)
 	if err != nil {
 		// If SQL query fails, return empty list (not an error)
 		return []TransportSummary{}, nil
 	}
 
-	var transports []TransportSummary
+	return toTransportSummaries(rows, c.sessionLanguageKey(ctx)), nil
+}
+
+// e070Row is one transport request or task from E070, with every E07T
+// translation of its description keyed by language.
+type e070Row struct {
+	Number    string
+	Parent    string // STRKORR: empty for a request header, set for a task
+	Function  string // TRFUNCTION: K=request, W=customizing request, else task
+	Status    string // TRSTATUS
+	Target    string // TARSYSTEM
+	Owner     string
+	ChangedAt string
+	Texts     map[string]string // LANGU -> AS4TEXT
+}
+
+// queryE070Rows reads modifiable transports matching where, merging the one
+// row per translation that the E07T join produces into a single e070Row.
+//
+// E07T is deliberately joined *without* a language filter. Pinning it to
+// LANGU='E' returns no description at all on systems whose transports are
+// described in another language; pickTransportText resolves the translation
+// instead.
+func (c *Client) queryE070Rows(ctx context.Context, where string) ([]e070Row, error) {
+	// TRSTATUS: D=Modifiable, R=Released, N=Released (import started)
+	query := `SELECT e070~TRKORR, e070~STRKORR, e070~TRFUNCTION, e070~TRSTATUS,
+		e070~TARSYSTEM, e070~AS4USER, e070~AS4DATE, e070~AS4TIME,
+		e07t~LANGU, e07t~AS4TEXT
+		FROM E070 AS e070
+		LEFT OUTER JOIN E07T AS e07t ON e070~TRKORR = e07t~TRKORR
+		WHERE e070~TRSTATUS = 'D'
+		AND ` + where + `
+		ORDER BY e070~TRKORR DESCENDING`
+
+	result, err := c.RunQuery(ctx, query, transportSQLMaxRows)
+	if err != nil {
+		return nil, err
+	}
+
+	var rows []e070Row
+	indexOf := make(map[string]int, len(result.Rows))
+
 	for _, row := range result.Rows {
+		number := getString(row, "TRKORR")
+		if number == "" {
+			continue
+		}
+
+		i, seen := indexOf[number]
+		if !seen {
+			i = len(rows)
+			indexOf[number] = i
+
+			entry := e070Row{
+				Number:   number,
+				Parent:   getString(row, "STRKORR"),
+				Function: getString(row, "TRFUNCTION"),
+				Status:   getString(row, "TRSTATUS"),
+				Target:   getString(row, "TARSYSTEM"),
+				Owner:    getString(row, "AS4USER"),
+				Texts:    make(map[string]string),
+			}
+			if date, clock := getString(row, "AS4DATE"), getString(row, "AS4TIME"); date != "" && clock != "" {
+				entry.ChangedAt = date + clock
+			}
+			rows = append(rows, entry)
+		}
+
+		if lang := getString(row, "LANGU"); lang != "" {
+			rows[i].Texts[lang] = getString(row, "AS4TEXT")
+		}
+	}
+
+	return rows, nil
+}
+
+// toTransportSummaries maps request headers onto the flat summary shape.
+func toTransportSummaries(rows []e070Row, sessionLang string) []TransportSummary {
+	var transports []TransportSummary
+
+	for _, row := range rows {
 		tr := TransportSummary{
-			Number:     getString(row, "TRKORR"),
-			Owner:      getString(row, "AS4USER"),
-			Description: getString(row, "AS4TEXT"),
-			Type:       getString(row, "TRFUNCTION"),
-			Status:     getString(row, "TRSTATUS"),
-			Target:     getString(row, "TARSYSTEM"),
+			Number:      row.Number,
+			Owner:       row.Owner,
+			Description: pickTransportText(row.Texts, sessionLang),
+			Type:        row.Function,
+			Status:      row.Status,
+			StatusText:  transportStatusText(row.Status),
+			Target:      row.Target,
+			TargetDesc:  transportFunctionText(row.Function),
+			ChangedAt:   row.ChangedAt,
 		}
-
-		// Map status code to text
-		switch tr.Status {
-		case "D":
-			tr.StatusText = "Modifiable"
-		case "R":
-			tr.StatusText = "Released"
-		case "N":
-			tr.StatusText = "Released (import started)"
-		}
-
-		// Map type code to text
-		switch tr.Type {
-		case "K":
-			tr.Type = "K"
-			tr.TargetDesc = "Workbench Request"
-		case "W":
-			tr.Type = "W"
-			tr.TargetDesc = "Customizing Request"
-		}
-
-		// Format date/time if available
-		date := getString(row, "AS4DATE")
-		time := getString(row, "AS4TIME")
-		if date != "" && time != "" {
-			tr.ChangedAt = date + time
-		}
-
 		transports = append(transports, tr)
 	}
 
-	return transports, nil
+	return transports
+}
+
+// buildUserTransports assembles the request/task tree. Tasks whose header is
+// absent from rows are dropped: without the header there is nothing to hang
+// them on, and a task alone is not a transport target.
+//
+// Requests and tasks are sorted by number, newest first. rows arrives in
+// per-chunk order, so without this the listing would reshuffle whenever the
+// number of requests crosses maxTransportInList.
+func buildUserTransports(rows []e070Row, sessionLang string) *UserTransports {
+	ordered := make([]*TransportRequest, 0, len(rows))
+	byNumber := make(map[string]*TransportRequest, len(rows))
+
+	for _, row := range rows {
+		if row.Parent != "" {
+			continue
+		}
+
+		var kind string
+		switch row.Function {
+		case "K":
+			kind = "workbench"
+		case "W":
+			kind = "customizing"
+		default:
+			continue
+		}
+
+		tr := &TransportRequest{
+			Number:      row.Number,
+			Owner:       row.Owner,
+			Description: pickTransportText(row.Texts, sessionLang),
+			Status:      row.Status,
+			Target:      row.Target,
+			Type:        kind,
+		}
+		ordered = append(ordered, tr)
+		byNumber[row.Number] = tr
+	}
+
+	for _, row := range rows {
+		if row.Parent == "" {
+			continue
+		}
+		parent, ok := byNumber[row.Parent]
+		if !ok {
+			continue
+		}
+		parent.Tasks = append(parent.Tasks, TransportTask{
+			Number:      row.Number,
+			Owner:       row.Owner,
+			Description: pickTransportText(row.Texts, sessionLang),
+			Status:      row.Status,
+		})
+	}
+
+	sort.Slice(ordered, func(i, j int) bool { return ordered[i].Number > ordered[j].Number })
+	for _, tr := range ordered {
+		sort.Slice(tr.Tasks, func(i, j int) bool { return tr.Tasks[i].Number > tr.Tasks[j].Number })
+	}
+
+	result := &UserTransports{}
+	for _, tr := range ordered {
+		if tr.Type == "workbench" {
+			result.Workbench = append(result.Workbench, *tr)
+		} else {
+			result.Customizing = append(result.Customizing, *tr)
+		}
+	}
+
+	return result
+}
+
+// pickTransportText chooses one description from a transport's translations:
+// the session language, else English, else any. Anything beats the empty string
+// a fixed LANGU='E' join yields on a system maintained in another language.
+func pickTransportText(byLang map[string]string, sessionLang string) string {
+	for _, lang := range []string{sessionLang, "E"} {
+		if lang == "" {
+			continue
+		}
+		if text := byLang[lang]; text != "" {
+			return text
+		}
+	}
+
+	langs := make([]string, 0, len(byLang))
+	for lang, text := range byLang {
+		if text != "" {
+			langs = append(langs, lang)
+		}
+	}
+	if len(langs) == 0 {
+		return ""
+	}
+
+	sort.Strings(langs) // deterministic pick
+	return byLang[langs[0]]
+}
+
+// sessionLanguageKey resolves the configured language to SAP's one-character
+// language key (SPRAS) via T002 — "DE" becomes "D". Returns "" when it cannot
+// be resolved; pickTransportText then falls back to English.
+func (c *Client) sessionLanguageKey(ctx context.Context) string {
+	lang := sqlSafeValue(c.config.Language)
+	switch len(lang) {
+	case 0:
+		return ""
+	case 1:
+		return lang // already a SPRAS key
+	}
+
+	result, err := c.RunQuery(ctx, "SELECT SPRAS FROM T002\n\t\tWHERE LAISO = '"+lang+"'", 1)
+	if err != nil || len(result.Rows) == 0 {
+		return ""
+	}
+
+	return getString(result.Rows[0], "SPRAS")
+}
+
+func transportStatusText(status string) string {
+	switch status {
+	case "D":
+		return "Modifiable"
+	case "R":
+		return "Released"
+	case "N":
+		return "Released (import started)"
+	}
+	return ""
+}
+
+func transportFunctionText(function string) string {
+	switch function {
+	case "K":
+		return "Workbench Request"
+	case "W":
+		return "Customizing Request"
+	}
+	return ""
+}
+
+// sqlSafeValue strips anything that could terminate a SQL literal. SAP user
+// names and transport numbers are uppercase alphanumerics plus a few
+// separators, so unexpected characters are dropped rather than escaped.
+func sqlSafeValue(value string) string {
+	var b strings.Builder
+	for _, r := range strings.ToUpper(strings.TrimSpace(value)) {
+		switch {
+		case r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '_', r == '/', r == '.', r == '-':
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+
+// sqlInList renders a quoted IN-list, wrapping onto a new line every
+// sqlInListItemsPerLine entries: the freestyle SQL endpoint truncates each
+// *line* at 255 characters, silently cutting a long single-line list mid-token.
+func sqlInList(values []string) string {
+	var b strings.Builder
+	for i, value := range values {
+		if i > 0 {
+			b.WriteString(",")
+			if i%sqlInListItemsPerLine == 0 {
+				b.WriteString("\n  ")
+			} else {
+				b.WriteString(" ")
+			}
+		}
+		b.WriteString("'" + sqlSafeValue(value) + "'")
+	}
+	return b.String()
+}
+
+// chunkStrings splits values into slices of at most size entries.
+func chunkStrings(values []string, size int) [][]string {
+	var chunks [][]string
+	for start := 0; start < len(values); start += size {
+		end := start + size
+		if end > len(values) {
+			end = len(values)
+		}
+		chunks = append(chunks, values[start:end])
+	}
+	return chunks
 }
 
 // getString safely extracts a string value from a row map
