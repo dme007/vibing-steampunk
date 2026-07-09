@@ -287,11 +287,16 @@ func (s *SafetyConfig) CheckTransport(transport, opName string, isWrite bool) er
 	return nil
 }
 
-// CheckTransportableEdit returns an error if editing transportable objects is not allowed
-// This should be called when a transport parameter is provided to write operations
+// CheckTransportableEdit returns an error if editing transportable objects is not allowed.
+// This covers the case where the caller supplies a transport request explicitly.
+//
+// An empty transport is NOT evidence that the target is a local object: SAP
+// silently records changes to objects in transportable packages in an
+// auto-generated transport request. That case is guarded by
+// CheckTransportableEditPackage, which decides based on the resolved package.
 func (s *SafetyConfig) CheckTransportableEdit(transport, opName string) error {
 	if transport == "" {
-		return nil // No transport = local object, always allowed
+		return nil
 	}
 
 	if !s.AllowTransportableEdits {
@@ -310,6 +315,32 @@ func (s *SafetyConfig) CheckTransportableEdit(transport, opName string) error {
 	}
 
 	return nil
+}
+
+// IsLocalPackage reports whether pkg is a local package ($TMP, $ZFOO, ...).
+// Objects in local packages are never recorded in a transport request.
+func IsLocalPackage(pkg string) bool {
+	return strings.HasPrefix(pkg, "$")
+}
+
+// CheckTransportableEditPackage guards mutations that supply no transport request.
+//
+// Omitting the transport does not make an edit local. When the target object
+// lives in a transportable package, SAP accepts the change and records it in an
+// auto-generated transport request — which is exactly the modification of a
+// non-local object that AllowTransportableEdits is meant to gate. Only objects
+// in local ($*) packages may be edited without the explicit opt-in.
+func (s *SafetyConfig) CheckTransportableEditPackage(pkg, opName string) error {
+	if s.AllowTransportableEdits || IsLocalPackage(pkg) {
+		return nil
+	}
+
+	return fmt.Errorf(
+		"operation '%s' on package '%s' is blocked: editing transportable objects is disabled.\n"+
+			"No transport was supplied, but '%s' is not a local ($*) package — SAP would record the change in an auto-generated transport request.\n"+
+			"Use --allow-transportable-edits or SAP_ALLOW_TRANSPORTABLE_EDITS=true to enable, and pass an explicit transport.\n"+
+			"WARNING: This allows modifications to non-local objects that may affect production systems.",
+		opName, pkg, pkg)
 }
 
 // isTransportInWhitelist checks if a transport matches the AllowedTransports whitelist

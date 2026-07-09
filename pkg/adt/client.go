@@ -3,6 +3,7 @@ package adt
 import (
 	"context"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"html"
 	"net/http"
@@ -135,8 +136,46 @@ func (c *Client) checkObjectPackageSafety(ctx context.Context, objectURL string)
 }
 
 // checkTransportableEdit checks if editing objects that require transports is allowed.
-func (c *Client) checkTransportableEdit(transport, opName string) error {
-	return c.config.Safety.CheckTransportableEdit(transport, opName)
+//
+// Two cases, and the second one is the reason this takes a resolver:
+//
+//   - A transport was supplied. The caller has told us the object is
+//     transportable, so the opt-in flag and the transport whitelist decide.
+//
+//   - No transport was supplied. This does NOT mean the object is local. SAP
+//     happily accepts the write and records it in an auto-generated transport
+//     request, which is precisely the non-local modification the opt-in exists
+//     to prevent. So we resolve the target package and only let local ($*)
+//     objects through.
+func (c *Client) checkTransportableEdit(m MutationContext, resolve packageResolver) error {
+	if m.Transport != "" {
+		return c.config.Safety.CheckTransportableEdit(m.Transport, m.OpName)
+	}
+
+	// Opt-in granted: nothing left for this check to enforce.
+	if c.config.Safety.AllowTransportableEdits {
+		return nil
+	}
+
+	pkg, err := resolve()
+	switch {
+	case errors.Is(err, errPackageContextMissing), errors.Is(err, errPackageSurfaceUnsupported):
+		// Early-rejection gates carry no object identity, and UI5 app→package
+		// resolution is still missing. Both delegate to an inner gate that
+		// knows the object; rejecting here would block legitimate local work.
+		return nil
+
+	case err != nil:
+		// The object exists but we could not determine its package. Fail
+		// closed: a guard that gives up under uncertainty is not a guard.
+		return fmt.Errorf(
+			"operation '%s' is blocked: cannot determine the target package (%w).\n"+
+				"Editing objects outside local ($*) packages requires explicit opt-in.\n"+
+				"Use --allow-transportable-edits or SAP_ALLOW_TRANSPORTABLE_EDITS=true and pass an explicit transport.",
+			m.OpName, err)
+	}
+
+	return c.config.Safety.CheckTransportableEditPackage(pkg, m.OpName)
 }
 
 func (c *Client) getObjectPackage(ctx context.Context, objectURL string) (string, error) {
