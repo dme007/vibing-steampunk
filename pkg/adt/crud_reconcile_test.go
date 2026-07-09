@@ -476,7 +476,10 @@ func TestUpdateClassInclude_UsesStatefulSession(t *testing.T) {
 		},
 	}
 	tracker := &headerCaptureMock{inner: mock}
-	cfg := NewConfig("https://sap.example.com:44300", "user", "pass")
+	// Opt in to transportable edits: without it the mutation gate would resolve
+	// the target package via SearchObject, which this mock does not serve. The
+	// subject here is session affinity, not the transportable-edit policy.
+	cfg := NewConfig("https://sap.example.com:44300", "user", "pass", WithAllowTransportableEdits())
 	transport := NewTransportWithClient(cfg, tracker)
 	client := NewClientWithTransport(cfg, transport)
 
@@ -519,7 +522,10 @@ func TestCreateTestInclude_UsesStatefulSession(t *testing.T) {
 		},
 	}
 	tracker := &headerCaptureMock{inner: mock}
-	cfg := NewConfig("https://sap.example.com:44300", "user", "pass")
+	// Opt in to transportable edits: without it the mutation gate would resolve
+	// the target package via SearchObject, which this mock does not serve. The
+	// subject here is session affinity, not the transportable-edit policy.
+	cfg := NewConfig("https://sap.example.com:44300", "user", "pass", WithAllowTransportableEdits())
 	transport := NewTransportWithClient(cfg, tracker)
 	client := NewClientWithTransport(cfg, transport)
 

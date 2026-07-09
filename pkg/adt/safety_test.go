@@ -410,3 +410,70 @@ func TestSafetyConfig_CheckTransportableEdit_ErrorMessage(t *testing.T) {
 		t.Error("Error message should mention environment variable")
 	}
 }
+
+func TestSafetyConfig_CheckTransportableEditPackage(t *testing.T) {
+	tests := []struct {
+		name        string
+		config      SafetyConfig
+		pkg         string
+		expectError bool
+	}{
+		{
+			name:        "Local package without opt-in - allowed",
+			config:      SafetyConfig{AllowTransportableEdits: false},
+			pkg:         "$TMP",
+			expectError: false,
+		},
+		{
+			name:        "Local Z package without opt-in - allowed",
+			config:      SafetyConfig{AllowTransportableEdits: false},
+			pkg:         "$ZDEV",
+			expectError: false,
+		},
+		{
+			name:        "Transportable package without opt-in - blocked",
+			config:      SafetyConfig{AllowTransportableEdits: false},
+			pkg:         "ZDB02_BPC",
+			expectError: true,
+		},
+		{
+			name:        "Transportable package with opt-in - allowed",
+			config:      SafetyConfig{AllowTransportableEdits: true},
+			pkg:         "ZDB02_BPC",
+			expectError: false,
+		},
+		{
+			name:        "Empty package is not local - blocked",
+			config:      SafetyConfig{AllowTransportableEdits: false},
+			pkg:         "",
+			expectError: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := tt.config.CheckTransportableEditPackage(tt.pkg, "EditSource")
+			if tt.expectError && err == nil {
+				t.Error("Expected error but got nil")
+			}
+			if !tt.expectError && err != nil {
+				t.Errorf("Expected no error but got: %v", err)
+			}
+		})
+	}
+}
+
+func TestIsLocalPackage(t *testing.T) {
+	cases := map[string]bool{
+		"$TMP":      true,
+		"$ZDEV":     true,
+		"ZDB02_BPC": false,
+		"SAPMSSY0":  false,
+		"":          false,
+	}
+	for pkg, want := range cases {
+		if got := IsLocalPackage(pkg); got != want {
+			t.Errorf("IsLocalPackage(%q) = %v, want %v", pkg, got, want)
+		}
+	}
+}

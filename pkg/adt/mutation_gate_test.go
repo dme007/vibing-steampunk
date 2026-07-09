@@ -7,11 +7,15 @@ import (
 	"testing"
 )
 
-func TestCheckMutation_NoPolicy_Passes(t *testing.T) {
+func TestCheckMutation_NoPolicy_LocalPackage_Passes(t *testing.T) {
+	mock := &mockTransportClient{
+		responses: map[string]*http.Response{
+			"search":    newSearchResponse("/sap/bc/adt/programs/programs/ztest", "PROG/P", "ZTEST", "$TMP"),
+			"discovery": newTestResponse("OK"),
+		},
+	}
 	cfg := NewConfig("https://sap.example.com:44300", "user", "pass")
-	client := NewClientWithTransport(cfg, NewTransportWithClient(cfg, &mockTransportClient{
-		responses: map[string]*http.Response{"discovery": newTestResponse("OK")},
-	}))
+	client := NewClientWithTransport(cfg, NewTransportWithClient(cfg, mock))
 
 	err := client.checkMutation(context.Background(), MutationContext{
 		Op:        OpUpdate,
@@ -19,7 +23,89 @@ func TestCheckMutation_NoPolicy_Passes(t *testing.T) {
 		ObjectURL: "/sap/bc/adt/programs/programs/ZTEST",
 	})
 	if err != nil {
-		t.Fatalf("expected no error when no policy configured, got: %v", err)
+		t.Fatalf("expected local package to pass without opt-in, got: %v", err)
+	}
+}
+
+// TestCheckMutation_NoTransport_TransportablePackage_Blocked pins the hole this
+// guard closes: omitting the transport does not make an edit local. SAP would
+// accept the write and record it in an auto-generated transport request.
+func TestCheckMutation_NoTransport_TransportablePackage_Blocked(t *testing.T) {
+	mock := &mockTransportClient{
+		responses: map[string]*http.Response{
+			"search":    newSearchResponse("/sap/bc/adt/programs/programs/ztest", "PROG/P", "ZTEST", "ZDB02_BPC"),
+			"discovery": newTestResponse("OK"),
+		},
+	}
+	cfg := NewConfig("https://sap.example.com:44300", "user", "pass")
+	client := NewClientWithTransport(cfg, NewTransportWithClient(cfg, mock))
+
+	err := client.checkMutation(context.Background(), MutationContext{
+		Op:        OpUpdate,
+		OpName:    "EditSource",
+		ObjectURL: "/sap/bc/adt/programs/programs/ZTEST",
+	})
+	if err == nil {
+		t.Fatal("expected edit of a transportable object without transport to be blocked")
+	}
+	if !strings.Contains(err.Error(), "ZDB02_BPC") {
+		t.Fatalf("expected error to name the resolved package, got: %v", err)
+	}
+}
+
+func TestCheckMutation_NoTransport_TransportablePackage_AllowedWithOptIn(t *testing.T) {
+	mock := &mockTransportClient{
+		responses: map[string]*http.Response{
+			"search":    newSearchResponse("/sap/bc/adt/programs/programs/ztest", "PROG/P", "ZTEST", "ZDB02_BPC"),
+			"discovery": newTestResponse("OK"),
+		},
+	}
+	cfg := NewConfig("https://sap.example.com:44300", "user", "pass", WithAllowTransportableEdits())
+	client := NewClientWithTransport(cfg, NewTransportWithClient(cfg, mock))
+
+	err := client.checkMutation(context.Background(), MutationContext{
+		Op:        OpUpdate,
+		OpName:    "EditSource",
+		ObjectURL: "/sap/bc/adt/programs/programs/ZTEST",
+	})
+	if err != nil {
+		t.Fatalf("expected opt-in to allow the edit, got: %v", err)
+	}
+}
+
+// TestCheckMutation_NoTransport_UnresolvablePackage_FailsClosed: a guard that
+// gives up under uncertainty is not a guard.
+func TestCheckMutation_NoTransport_UnresolvablePackage_FailsClosed(t *testing.T) {
+	cfg := NewConfig("https://sap.example.com:44300", "user", "pass")
+	client := NewClientWithTransport(cfg, NewTransportWithClient(cfg, &mockTransportClient{
+		responses: map[string]*http.Response{"discovery": newTestResponse("OK")},
+	}))
+
+	err := client.checkMutation(context.Background(), MutationContext{
+		Op:        OpUpdate,
+		OpName:    "EditSource",
+		ObjectURL: "/sap/bc/adt/programs/programs/ZTEST",
+	})
+	if err == nil {
+		t.Fatal("expected gate to fail closed when the package cannot be resolved")
+	}
+}
+
+// TestCheckMutation_EarlyRejectionGate_Defers covers the top-level WriteSource
+// gate, which carries neither ObjectURL nor Package. It must not reject: the
+// inner gate that knows the object performs the real check.
+func TestCheckMutation_EarlyRejectionGate_Defers(t *testing.T) {
+	cfg := NewConfig("https://sap.example.com:44300", "user", "pass")
+	client := NewClientWithTransport(cfg, NewTransportWithClient(cfg, &mockTransportClient{
+		responses: map[string]*http.Response{"discovery": newTestResponse("OK")},
+	}))
+
+	err := client.checkMutation(context.Background(), MutationContext{
+		Op:     OpWorkflow,
+		OpName: "WriteSource",
+	})
+	if err != nil {
+		t.Fatalf("expected early-rejection gate to defer to the inner gate, got: %v", err)
 	}
 }
 

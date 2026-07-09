@@ -2,7 +2,9 @@ package adt
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"sync"
 )
 
 // mutationGateSkipKey is the context-key used to mark that the unified
@@ -43,6 +45,61 @@ func withMutationGateAlreadyRan(ctx context.Context) context.Context {
 func mutationGateAlreadyRan(ctx context.Context) bool {
 	v, _ := ctx.Value(mutationGateSkipKey).(bool)
 	return v
+}
+
+// errPackageContextMissing signals that a MutationContext carries neither an
+// explicit Package nor an ObjectURL, so no package can be resolved from it.
+// Top-level "early rejection" gates (e.g. WriteSource) have this shape and
+// delegate the precise check to an inner gate that does know the object.
+var errPackageContextMissing = errors.New("mutation context carries neither Package nor ObjectURL")
+
+// errPackageSurfaceUnsupported signals that package resolution is not
+// implemented for the mutation's object surface (currently: UI5).
+var errPackageSurfaceUnsupported = errors.New("package resolution not implemented for this object surface")
+
+// packageResolver resolves the target package of a mutation at most once.
+// Resolution costs a stateless SearchObject hop, so the package-ownership check
+// and the transportable-edit check share one resolver rather than each issuing
+// its own request.
+type packageResolver func() (string, error)
+
+func (c *Client) mutationPackageResolver(ctx context.Context, m MutationContext) packageResolver {
+	var (
+		once sync.Once
+		pkg  string
+		err  error
+	)
+	return func() (string, error) {
+		once.Do(func() { pkg, err = c.resolveMutationPackage(ctx, m) })
+		return pkg, err
+	}
+}
+
+// resolveMutationPackage determines the package a mutation targets.
+func (c *Client) resolveMutationPackage(ctx context.Context, m MutationContext) (string, error) {
+	// Create paths supply the package directly.
+	if m.Package != "" {
+		return m.Package, nil
+	}
+
+	if m.ObjectURL == "" {
+		return "", errPackageContextMissing
+	}
+
+	switch m.Surface {
+	case SurfaceADT:
+		pkg, err := c.getObjectPackage(ctx, m.ObjectURL)
+		if err != nil {
+			return "", fmt.Errorf("resolving package for %s: %w", normalizeObjectURLForPackageCheck(m.ObjectURL), err)
+		}
+		return pkg, nil
+
+	case SurfaceUI5:
+		return "", errPackageSurfaceUnsupported
+
+	default:
+		return "", fmt.Errorf("mutation gate: unknown surface %d for %s", m.Surface, m.OpName)
+	}
 }
 
 // MutationSurface identifies the object surface a mutation targets. Different
@@ -104,7 +161,8 @@ type MutationContext struct {
 //  1. Operation-type safety check (read-only, allowed/disallowed ops)
 //  2. Package ownership check (resolves from ObjectURL for existing objects,
 //     or uses explicit Package for creates)
-//  3. Transportable-edit check (when a transport is supplied)
+//  3. Transportable-edit check (both when a transport is supplied and when it
+//     is omitted — see checkTransportableEdit)
 //
 // This is the single source of truth for mutation policy. Individual mutators
 // should call this at the top of their implementation instead of wiring the
@@ -126,13 +184,16 @@ func (c *Client) checkMutation(ctx context.Context, m MutationContext) error {
 		return err
 	}
 
+	// Checks 2 and 3 both need the target package; resolve it at most once.
+	resolve := c.mutationPackageResolver(ctx, m)
+
 	// 2. Package ownership check
-	if err := c.checkMutationPackage(ctx, m); err != nil {
+	if err := c.checkMutationPackage(m, resolve); err != nil {
 		return err
 	}
 
 	// 3. Transportable-edit check
-	if err := c.checkTransportableEdit(m.Transport, m.OpName); err != nil {
+	if err := c.checkTransportableEdit(m, resolve); err != nil {
 		return err
 	}
 
@@ -141,27 +202,17 @@ func (c *Client) checkMutation(ctx context.Context, m MutationContext) error {
 
 // checkMutationPackage validates the target package for a mutation. If no
 // package whitelist is configured, the check is a no-op.
-func (c *Client) checkMutationPackage(ctx context.Context, m MutationContext) error {
+func (c *Client) checkMutationPackage(m MutationContext, resolve packageResolver) error {
 	if len(c.config.Safety.AllowedPackages) == 0 {
 		return nil
 	}
 
-	// If the caller supplied an explicit package (create path), check it
-	// directly.
-	if m.Package != "" {
-		return c.checkPackageSafety(m.Package)
-	}
-
-	// Otherwise resolve the package from the existing object.
-	if m.ObjectURL == "" {
+	pkg, err := resolve()
+	switch {
+	case errors.Is(err, errPackageContextMissing):
 		return fmt.Errorf("mutation gate: %s requires either ObjectURL or Package when AllowedPackages is configured", m.OpName)
-	}
 
-	switch m.Surface {
-	case SurfaceADT:
-		return c.checkObjectPackageSafety(ctx, m.ObjectURL)
-
-	case SurfaceUI5:
+	case errors.Is(err, errPackageSurfaceUnsupported):
 		// UI5 app→package resolution is not yet implemented. Fail closed
 		// when a package whitelist is configured so that UI5 mutations do
 		// not silently bypass policy.
@@ -169,7 +220,9 @@ func (c *Client) checkMutationPackage(ctx context.Context, m MutationContext) er
 			"operation '%s' on UI5 surface is blocked: UI5 app→package resolution not yet implemented, cannot verify package against SAP_ALLOWED_PACKAGES (tracked as follow-up)",
 			m.OpName)
 
-	default:
-		return fmt.Errorf("mutation gate: unknown surface %d for %s", m.Surface, m.OpName)
+	case err != nil:
+		return err
 	}
+
+	return c.checkPackageSafety(pkg)
 }
