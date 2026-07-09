@@ -1,6 +1,7 @@
 package adt
 
 import (
+	"strings"
 	"testing"
 )
 
@@ -284,5 +285,245 @@ func TestTransportTypes(t *testing.T) {
 
 	if info.LockedByUser != "DEVELOPER" {
 		t.Errorf("TransportInfo.LockedByUser mismatch")
+	}
+}
+
+// --- E070/E07T SQL fallback ---
+
+func TestPickTransportText(t *testing.T) {
+	tests := []struct {
+		name        string
+		byLang      map[string]string
+		sessionLang string
+		want        string
+	}{
+		{
+			// The bug this replaced: a fixed LANGU='E' join returned "" on a
+			// system whose transports are described in German.
+			name:        "german only, german session",
+			byLang:      map[string]string{"D": "Kapa Planung"},
+			sessionLang: "D",
+			want:        "Kapa Planung",
+		},
+		{
+			name:        "german only, unresolved session language",
+			byLang:      map[string]string{"D": "Kapa Planung"},
+			sessionLang: "",
+			want:        "Kapa Planung",
+		},
+		{
+			name:        "session language wins over english",
+			byLang:      map[string]string{"D": "Deutsch", "E": "English"},
+			sessionLang: "D",
+			want:        "Deutsch",
+		},
+		{
+			name:        "english wins when session language absent",
+			byLang:      map[string]string{"F": "Francais", "E": "English"},
+			sessionLang: "D",
+			want:        "English",
+		},
+		{
+			name:        "deterministic pick when neither present",
+			byLang:      map[string]string{"F": "Francais", "S": "Espanol"},
+			sessionLang: "D",
+			want:        "Francais",
+		},
+		{
+			name:        "empty text is not a match",
+			byLang:      map[string]string{"D": "", "E": "English"},
+			sessionLang: "D",
+			want:        "English",
+		},
+		{
+			name:        "no texts at all",
+			byLang:      map[string]string{},
+			sessionLang: "D",
+			want:        "",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := pickTransportText(tt.byLang, tt.sessionLang); got != tt.want {
+				t.Errorf("pickTransportText() = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestBuildUserTransports(t *testing.T) {
+	rows := []e070Row{
+		{Number: "DBZK907777", Function: "K", Status: "D", Target: "ZBZ.101", Owner: "X60000469",
+			Texts: map[string]string{"D": "PoC - Neue Stammdaten"}},
+		{Number: "DBZK907778", Parent: "DBZK907777", Function: "X", Status: "D", Owner: "X60000469",
+			Texts: map[string]string{"D": "PoC - Neue Stammdaten"}},
+		// Foreign-owned task under the user's request: must still be attached.
+		{Number: "DBZK907779", Parent: "DBZK907777", Function: "X", Status: "D", Owner: "X60033528",
+			Texts: map[string]string{"D": "PoC - Neue Stammdaten"}},
+		{Number: "DBZK907481", Function: "W", Status: "D", Owner: "X60000469",
+			Texts: map[string]string{"E": "Customizing"}},
+		// Orphan task: its header is not in the result set, so it is dropped.
+		{Number: "DBZK909999", Parent: "DBZK900000", Function: "S", Status: "D", Owner: "X60000469"},
+	}
+
+	result := buildUserTransports(rows, "D")
+
+	if len(result.Workbench) != 1 {
+		t.Fatalf("expected 1 workbench request, got %d", len(result.Workbench))
+	}
+	if len(result.Customizing) != 1 {
+		t.Fatalf("expected 1 customizing request, got %d", len(result.Customizing))
+	}
+
+	wb := result.Workbench[0]
+	if wb.Number != "DBZK907777" || wb.Type != "workbench" {
+		t.Errorf("workbench request mismatch: %+v", wb)
+	}
+	if wb.Description != "PoC - Neue Stammdaten" {
+		t.Errorf("description = %q, want German text", wb.Description)
+	}
+	if len(wb.Tasks) != 2 {
+		t.Fatalf("expected 2 tasks, got %d", len(wb.Tasks))
+	}
+	foreign := false
+	for _, task := range wb.Tasks {
+		if task.Number == "DBZK907779" && task.Owner == "X60033528" {
+			foreign = true
+		}
+	}
+	if !foreign {
+		t.Errorf("foreign-owned task not attached: %+v", wb.Tasks)
+	}
+
+	if cz := result.Customizing[0]; cz.Number != "DBZK907481" || cz.Type != "customizing" {
+		t.Errorf("customizing request mismatch: %+v", cz)
+	}
+}
+
+func TestToTransportSummaries(t *testing.T) {
+	rows := []e070Row{
+		{Number: "DBZK907777", Function: "K", Status: "D", Target: "ZBZ.101",
+			Owner: "X60000469", ChangedAt: "20260701083225",
+			Texts: map[string]string{"D": "PoC - Neue Stammdaten"}},
+	}
+
+	got := toTransportSummaries(rows, "D")
+	if len(got) != 1 {
+		t.Fatalf("expected 1 summary, got %d", len(got))
+	}
+
+	tr := got[0]
+	if tr.Description != "PoC - Neue Stammdaten" {
+		t.Errorf("Description = %q", tr.Description)
+	}
+	if tr.StatusText != "Modifiable" {
+		t.Errorf("StatusText = %q", tr.StatusText)
+	}
+	if tr.TargetDesc != "Workbench Request" {
+		t.Errorf("TargetDesc = %q", tr.TargetDesc)
+	}
+	if tr.ChangedAt != "20260701083225" {
+		t.Errorf("ChangedAt = %q", tr.ChangedAt)
+	}
+}
+
+func TestSQLSafeValue(t *testing.T) {
+	tests := []struct{ in, want string }{
+		{"x60000469", "X60000469"},
+		{"  DBZK907777  ", "DBZK907777"},
+		{"DE", "DE"},
+		{"' OR '1'='1", "OR11"},         // quote injection stripped
+		{"A'; DROP TABLE E070--", "ADROPTABLEE070--"},
+		{"/BIC/ZFOO.BAR", "/BIC/ZFOO.BAR"},
+	}
+
+	for _, tt := range tests {
+		if got := sqlSafeValue(tt.in); got != tt.want {
+			t.Errorf("sqlSafeValue(%q) = %q, want %q", tt.in, got, tt.want)
+		}
+	}
+}
+
+func TestSQLInListWrapsLines(t *testing.T) {
+	values := make([]string, 20)
+	for i := range values {
+		values[i] = "DBZK90000" + string(rune('A'+i))
+	}
+
+	list := sqlInList(values)
+
+	// Every line must stay under the endpoint's 255-character limit, otherwise
+	// the query is silently truncated mid-token.
+	for _, line := range strings.Split(list, "\n") {
+		if len(line) >= 255 {
+			t.Errorf("line of %d chars exceeds the 255 limit: %q", len(line), line)
+		}
+	}
+
+	if strings.Count(list, ",") != len(values)-1 {
+		t.Errorf("expected %d separators, got %d", len(values)-1, strings.Count(list, ","))
+	}
+	if !strings.Contains(list, "\n") {
+		t.Error("expected the list to wrap onto multiple lines")
+	}
+}
+
+func TestChunkStrings(t *testing.T) {
+	got := chunkStrings([]string{"a", "b", "c", "d", "e"}, 2)
+	if len(got) != 3 {
+		t.Fatalf("expected 3 chunks, got %d", len(got))
+	}
+	if len(got[2]) != 1 || got[2][0] != "e" {
+		t.Errorf("last chunk mismatch: %v", got[2])
+	}
+	if chunkStrings(nil, 2) != nil {
+		t.Error("expected nil for empty input")
+	}
+}
+
+func TestBuildUserTransportsOrderIsChunkIndependent(t *testing.T) {
+	// queryE070Rows sorts within one query; when the request list is split
+	// across chunks, rows arrive in per-chunk order. The result must not depend
+	// on how the chunks fell.
+	rowsA := []e070Row{
+		{Number: "DBZK900100", Function: "K", Status: "D"},
+		{Number: "DBZK900101", Parent: "DBZK900100", Function: "X", Status: "D"},
+		{Number: "DBZK900102", Parent: "DBZK900100", Function: "X", Status: "D"},
+		{Number: "DBZK900300", Function: "K", Status: "D"},
+		{Number: "DBZK900200", Function: "K", Status: "D"},
+	}
+	// Same rows, different chunk order.
+	rowsB := []e070Row{
+		{Number: "DBZK900200", Function: "K", Status: "D"},
+		{Number: "DBZK900300", Function: "K", Status: "D"},
+		{Number: "DBZK900100", Function: "K", Status: "D"},
+		{Number: "DBZK900102", Parent: "DBZK900100", Function: "X", Status: "D"},
+		{Number: "DBZK900101", Parent: "DBZK900100", Function: "X", Status: "D"},
+	}
+
+	wantRequests := []string{"DBZK900300", "DBZK900200", "DBZK900100"}
+	wantTasks := []string{"DBZK900102", "DBZK900101"}
+
+	for name, rows := range map[string][]e070Row{"orderA": rowsA, "orderB": rowsB} {
+		t.Run(name, func(t *testing.T) {
+			result := buildUserTransports(rows, "D")
+
+			var gotRequests []string
+			for _, tr := range result.Workbench {
+				gotRequests = append(gotRequests, tr.Number)
+			}
+			if strings.Join(gotRequests, ",") != strings.Join(wantRequests, ",") {
+				t.Errorf("requests = %v, want %v", gotRequests, wantRequests)
+			}
+
+			var gotTasks []string
+			for _, task := range result.Workbench[2].Tasks {
+				gotTasks = append(gotTasks, task.Number)
+			}
+			if strings.Join(gotTasks, ",") != strings.Join(wantTasks, ",") {
+				t.Errorf("tasks = %v, want %v", gotTasks, wantTasks)
+			}
+		})
 	}
 }
