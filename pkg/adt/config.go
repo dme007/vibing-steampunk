@@ -54,6 +54,19 @@ type Config struct {
 	// ReauthFunc is called on 401 to re-authenticate (e.g., re-run SAML dance).
 	// Returns fresh cookies for the SAP system. Only used when HasBasicAuth() is false.
 	ReauthFunc func(ctx context.Context) (map[string]string, error)
+
+	// ProxyContextIDGuard enables a workaround for session-holding HTTP
+	// proxies (e.g. the SAP BAS destination proxy) that strip Set-Cookie
+	// from responses, keep the SAP sap-contextid themselves and inject it
+	// into every request that carries no Cookie header. Because a
+	// stateless request ends the injected context on the SAP side, the
+	// very next request fails with ICMENOSESSION and the proxy never
+	// recovers on its own. When enabled: stateless requests carry an
+	// explicit empty "sap-contextid=" cookie (so the proxy does not inject
+	// its context and the stateful context survives), and the CSRF fetch
+	// opens a fresh stateful context with an empty contextid so the proxy
+	// re-learns a live one. Also enabled via SAP_PROXY_CONTEXTID_GUARD=true.
+	ProxyContextIDGuard bool
 }
 
 // Option is a functional option for configuring the ADT client.
@@ -77,6 +90,14 @@ func WithLanguage(lang string) Option {
 func WithInsecureSkipVerify() Option {
 	return func(c *Config) {
 		c.InsecureSkipVerify = true
+	}
+}
+
+// WithProxyContextIDGuard enables the session-holding-proxy workaround
+// (see Config.ProxyContextIDGuard).
+func WithProxyContextIDGuard() Option {
+	return func(c *Config) {
+		c.ProxyContextIDGuard = true
 	}
 }
 
