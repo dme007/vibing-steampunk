@@ -120,6 +120,7 @@ type Transport struct {
 // NewTransport creates a new Transport with the given configuration.
 func NewTransport(cfg *Config) *Transport {
 	hc := cfg.NewHTTPClient()
+	applyProxyContextIDGuardEnv(cfg)
 	return &Transport{
 		config:     cfg,
 		httpClient: hc,
@@ -130,6 +131,7 @@ func NewTransport(cfg *Config) *Transport {
 // NewTransportWithClient creates a new Transport with a custom HTTP client.
 // This is useful for testing with mock HTTP clients.
 func NewTransportWithClient(cfg *Config, client HTTPDoer) *Transport {
+	applyProxyContextIDGuardEnv(cfg)
 	t := &Transport{
 		config:     cfg,
 		httpClient: client,
@@ -205,6 +207,7 @@ func (t *Transport) Request(ctx context.Context, path string, opts *RequestOptio
 
 	// Set default headers
 	t.setDefaultHeaders(req, opts)
+	t.applyProxyContextIDGuard(req)
 
 	// Add CSRF token for modifying requests
 	if isModifyingMethod(opts.Method) {
@@ -341,6 +344,7 @@ func (t *Transport) retryRequest(ctx context.Context, path string, opts *Request
 	if t.config.SessionType == SessionStateful {
 		req.Header.Set("X-sap-adt-sessiontype", "stateful")
 	}
+	t.applyProxyContextIDGuard(req)
 
 	traceHTTPRequest(req, opts.Body)
 	resp, err := t.httpClient.Do(req)
@@ -395,6 +399,16 @@ func (t *Transport) fetchCSRFToken(ctx context.Context) error {
 	// Set session type header for stateful sessions
 	if t.config.SessionType == SessionStateful {
 		req.Header.Set("X-sap-adt-sessiontype", "stateful")
+	}
+
+	// Session-holding proxy: open a fresh stateful context with an empty
+	// contextid so the proxy replaces its (possibly dead) stored context
+	// with a live one. Verified against SAP BAS: HEAD + stateful +
+	// "Cookie: sap-contextid=" heals ICMENOSESSION for all follow-up
+	// requests; without the stateful header the proxy keeps the dead one.
+	if t.config.ProxyContextIDGuard && !t.hasJarCookies(req) && req.Header.Get("Cookie") == "" {
+		req.Header.Set("X-sap-adt-sessiontype", "stateful")
+		req.Header.Set("Cookie", "sap-contextid=")
 	}
 
 	traceHTTPRequest(req, nil)
@@ -508,6 +522,49 @@ func (t *Transport) extractSessionID(resp *http.Response) string {
 		}
 	}
 	return ""
+}
+
+// applyProxyContextIDGuardEnv switches Config.ProxyContextIDGuard on when
+// SAP_PROXY_CONTEXTID_GUARD=true is set in the environment.
+func applyProxyContextIDGuardEnv(cfg *Config) {
+	if cfg == nil || cfg.ProxyContextIDGuard {
+		return
+	}
+	if strings.EqualFold(strings.TrimSpace(os.Getenv("SAP_PROXY_CONTEXTID_GUARD")), "true") {
+		cfg.ProxyContextIDGuard = true
+	}
+}
+
+// hasJarCookies reports whether the cookie jar holds cookies for the
+// request URL (i.e. we talk to SAP directly and manage the session
+// ourselves). Behind a session-holding proxy the jar stays empty because
+// Set-Cookie never reaches the client.
+func (t *Transport) hasJarCookies(req *http.Request) bool {
+	if t.jar == nil || req.URL == nil {
+		return false
+	}
+	return len(t.jar.Cookies(req.URL)) > 0
+}
+
+// applyProxyContextIDGuard sends an explicit empty "sap-contextid=" cookie
+// on stateless requests when Config.ProxyContextIDGuard is enabled and no
+// cookie (jar or user-provided) is present. This stops a session-holding
+// proxy from injecting its stored stateful context into a stateless
+// request — which would end that context on the SAP side and leave every
+// following request in ICMENOSESSION. Stateful requests are left alone
+// so the proxy keeps injecting the live context that lock handles are
+// bound to.
+func (t *Transport) applyProxyContextIDGuard(req *http.Request) {
+	if !t.config.ProxyContextIDGuard {
+		return
+	}
+	if req.Header.Get("X-sap-adt-sessiontype") == "stateful" {
+		return
+	}
+	if req.Header.Get("Cookie") != "" || t.hasJarCookies(req) {
+		return
+	}
+	req.Header.Set("Cookie", "sap-contextid=")
 }
 
 // clearSAPSessionCookies replaces the cookie jar with a fresh one to
