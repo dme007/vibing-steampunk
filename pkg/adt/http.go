@@ -376,7 +376,22 @@ func (t *Transport) retryRequest(ctx context.Context, path string, opts *Request
 
 // fetchCSRFToken retrieves a CSRF token from the server.
 // Uses /core/discovery with HEAD for optimal performance (~25ms vs ~56s for GET on /discovery)
+//
+// Behind a session-holding proxy (ProxyContextIDGuard) the HEAD opens a
+// fresh stateful context (stateful + empty sap-contextid) so a dead proxy
+// context gets replaced — see fetchCSRFTokenMode for the reuse variant.
 func (t *Transport) fetchCSRFToken(ctx context.Context) error {
+	return t.fetchCSRFTokenMode(ctx, true)
+}
+
+// fetchCSRFTokenMode is fetchCSRFToken with control over the proxy-guard
+// behaviour. freshContext=true opens a new stateful context (heals a dead
+// one, but orphans the previous live context on the server); freshContext=
+// false sends stateful without a Cookie override, so the proxy injects its
+// stored context and SAP keeps exactly that one alive. Without the guard
+// (or when a real cookie jar / user cookies are in play) both modes behave
+// identically.
+func (t *Transport) fetchCSRFTokenMode(ctx context.Context, freshContext bool) error {
 	reqURL, err := t.buildURL("/sap/bc/adt/core/discovery", nil)
 	if err != nil {
 		return fmt.Errorf("building URL: %w", err)
@@ -406,9 +421,16 @@ func (t *Transport) fetchCSRFToken(ctx context.Context) error {
 	// with a live one. Verified against SAP BAS: HEAD + stateful +
 	// "Cookie: sap-contextid=" heals ICMENOSESSION for all follow-up
 	// requests; without the stateful header the proxy keeps the dead one.
+	// The ICM evaluates the FIRST sap-contextid in the header, so the
+	// empty value in front wins over whatever the proxy appends. With
+	// freshContext=false the Cookie override is left out: the proxy injects
+	// its live context and the request keeps that context alive instead
+	// of rotating it (used by Ping).
 	if t.config.ProxyContextIDGuard && !t.hasJarCookies(req) && req.Header.Get("Cookie") == "" {
 		req.Header.Set("X-sap-adt-sessiontype", "stateful")
-		req.Header.Set("Cookie", "sap-contextid=")
+		if freshContext {
+			req.Header.Set("Cookie", "sap-contextid=")
+		}
 	}
 
 	traceHTTPRequest(req, nil)
@@ -697,7 +719,22 @@ func IsSessionExpiredError(err error) bool {
 
 // Ping sends a lightweight HEAD request to /sap/bc/adt/core/discovery to keep the session alive.
 // It refreshes the CSRF token as a side effect.
+//
+// With ProxyContextIDGuard the ping first reuses the proxy's stored
+// stateful context (stateful, no Cookie override) — that is the only way
+// to actually keep that context (and any lock handle bound to it) alive.
+// Opening a fresh context on every ping would rotate the proxy's context
+// and leave an orphaned session on the server each time (verified in SM04
+// against SAP BAS, 2026-08-19). Only if the stored context is dead
+// (ICMENOSESSION → no token) does the ping fall back to healing with a
+// fresh context.
 func (t *Transport) Ping(ctx context.Context) error {
+	if !t.config.ProxyContextIDGuard {
+		return t.fetchCSRFToken(ctx)
+	}
+	if err := t.fetchCSRFTokenMode(ctx, false); err == nil {
+		return nil
+	}
 	return t.fetchCSRFToken(ctx)
 }
 

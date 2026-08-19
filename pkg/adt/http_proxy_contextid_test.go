@@ -154,3 +154,79 @@ func TestProxyContextIDGuard_ICMENOSESSIONRecovery(t *testing.T) {
 		t.Errorf("retry (stateless) Cookie = %q, want sap-contextid=", got)
 	}
 }
+
+// Keep-alive pings must not rotate the proxy's stored context: reuse it
+// (stateful, no Cookie override) and only heal with a fresh context when
+// the stored one is dead.
+func TestProxyContextIDGuard_PingReusesProxyContext(t *testing.T) {
+	mock := &mockHTTPClient{responses: []*http.Response{
+		newMockResponse(200, "", map[string]string{"X-CSRF-Token": "tok"}), // HEAD /core/discovery via live context
+	}}
+	cfg := NewConfig("https://sap.example.com", "u", "p", WithProxyContextIDGuard())
+	tr := NewTransportWithClient(cfg, mock)
+
+	if err := tr.Ping(context.Background()); err != nil {
+		t.Fatalf("Ping: %v", err)
+	}
+	if len(mock.requests) != 1 {
+		t.Fatalf("requests = %d, want 1 (reuse only, no heal)", len(mock.requests))
+	}
+	req := mock.requests[0]
+	if req.Method != http.MethodHead {
+		t.Fatalf("method = %s, want HEAD", req.Method)
+	}
+	if got := req.Header.Get("X-sap-adt-sessiontype"); got != "stateful" {
+		t.Errorf("sessiontype = %q, want stateful", got)
+	}
+	if got := req.Header.Get("Cookie"); got != "" {
+		t.Errorf("Cookie = %q, want none (proxy must inject its live context)", got)
+	}
+	if got := tr.getCSRFToken(); got != "tok" {
+		t.Errorf("token = %q, want tok", got)
+	}
+}
+
+func TestProxyContextIDGuard_PingHealsDeadContext(t *testing.T) {
+	mock := &mockHTTPClient{responses: []*http.Response{
+		newMockResponse(400, "ICMENOSESSION", nil),                          // reuse attempt → dead context, no token
+		newMockResponse(400, "", map[string]string{"X-CSRF-Token": "tok2"}), // heal: HEAD stateful + empty contextid
+	}}
+	cfg := NewConfig("https://sap.example.com", "u", "p", WithProxyContextIDGuard())
+	tr := NewTransportWithClient(cfg, mock)
+
+	if err := tr.Ping(context.Background()); err != nil {
+		t.Fatalf("Ping: %v", err)
+	}
+	if len(mock.requests) != 2 {
+		t.Fatalf("requests = %d, want 2 (reuse + heal)", len(mock.requests))
+	}
+	if got := mock.requests[0].Header.Get("Cookie"); got != "" {
+		t.Errorf("reuse Cookie = %q, want none", got)
+	}
+	heal := mock.requests[1]
+	if heal.Header.Get("X-sap-adt-sessiontype") != "stateful" || heal.Header.Get("Cookie") != "sap-contextid=" {
+		t.Errorf("heal request headers = %v", heal.Header)
+	}
+	if got := tr.getCSRFToken(); got != "tok2" {
+		t.Errorf("token = %q, want tok2", got)
+	}
+}
+
+func TestProxyContextIDGuard_PingWithoutGuardUnchanged(t *testing.T) {
+	t.Setenv("SAP_PROXY_CONTEXTID_GUARD", "")
+	mock := &mockHTTPClient{responses: []*http.Response{
+		newMockResponse(200, "", map[string]string{"X-CSRF-Token": "tok"}),
+	}}
+	cfg := NewConfig("https://sap.example.com", "u", "p")
+	tr := NewTransportWithClient(cfg, mock)
+
+	if err := tr.Ping(context.Background()); err != nil {
+		t.Fatalf("Ping: %v", err)
+	}
+	if len(mock.requests) != 1 {
+		t.Fatalf("requests = %d, want 1", len(mock.requests))
+	}
+	if got := mock.requests[0].Header.Get("Cookie"); got != "" {
+		t.Errorf("Cookie = %q, want none without guard", got)
+	}
+}
